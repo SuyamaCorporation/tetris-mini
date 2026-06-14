@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ブロック落としミニ</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  canvas { background: #0f172a; image-rendering: pixelated; touch-action: none; }
+  canvas:focus { outline: 3px solid #f59e0b; }
+  .key { display:inline-block; padding:2px 6px; background:#e5e7eb; border-radius:4px; font-family:monospace; font-size:0.8rem; }
+</style>
+</head>
+<body class="bg-gray-100 min-h-screen p-4">
+<main class="max-w-4xl mx-auto">
+  <h1 class="text-2xl md:text-3xl font-bold text-center mb-4">ブロック落としミニ</h1>
+
+  <div class="flex flex-col md:flex-row gap-4 justify-center items-start">
+    <div class="bg-white rounded-lg shadow p-3">
+      <canvas id="main" width="200" height="400" tabindex="0" aria-label="プレイ盤"></canvas>
+      <div class="text-center mt-2 flex gap-2 justify-center">
+        <button id="start" class="bg-indigo-600 text-white px-3 py-1 rounded text-sm hover:bg-indigo-700">スタート</button>
+        <button id="pause" class="bg-gray-600 text-white px-3 py-1 rounded text-sm hover:bg-gray-700">一時停止</button>
+      </div>
+    </div>
+
+    <div class="space-y-3 w-full md:w-56">
+      <div class="bg-white rounded-lg shadow p-3 text-sm">
+        <div class="font-bold mb-1">スコア</div>
+        <div class="font-mono text-xl" id="score">0</div>
+        <div class="mt-2">レベル: <span id="level" class="font-mono font-bold">1</span></div>
+        <div>ライン: <span id="lines" class="font-mono font-bold">0</span></div>
+        <div class="mt-2">ハイスコア: <span id="highscore" class="font-mono font-bold">0</span></div>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-3 text-sm">
+        <div class="font-bold mb-1">次</div>
+        <canvas id="next" width="80" height="80" class="mx-auto"></canvas>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-3 text-sm">
+        <div class="font-bold mb-1">ホールド</div>
+        <canvas id="hold" width="80" height="80" class="mx-auto"></canvas>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-3 text-xs">
+        <div class="font-bold mb-1">操作キー</div>
+        <div><span class="key">←→</span> 移動</div>
+        <div><span class="key">↓</span> ソフトドロップ</div>
+        <div><span class="key">↑</span> 回転</div>
+        <div><span class="key">Space</span> ハードドロップ</div>
+        <div><span class="key">Shift</span> ホールド</div>
+        <div><span class="key">P</span> 一時停止</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bg-white rounded-lg shadow p-4 mt-4">
+    <h2 class="font-bold mb-2">ハイスコア上位（30戦）</h2>
+    <ol id="ranking" class="text-sm space-y-1"></ol>
+    <button id="clearRanking" class="text-xs text-red-600 mt-2 hover:underline">記録をクリア</button>
+  </div>
+
+  <p class="text-xs text-gray-500 text-center mt-4">ゲームロジックは古典公知・グラフィックは独自簡略（商標ゼロ） / 外部送信ゼロ</p>
+</main>
+
+<script>
+'use strict';
+const COLS = 10, ROWS = 20, CELL = 20;
+
+// 7ピース・SRS簡略（古典公知）
+const PIECES = {
+  I: { c: '#06b6d4', shape: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]] },
+  O: { c: '#facc15', shape: [[1,1],[1,1]] },
+  T: { c: '#a855f7', shape: [[0,1,0],[1,1,1],[0,0,0]] },
+  S: { c: '#22c55e', shape: [[0,1,1],[1,1,0],[0,0,0]] },
+  Z: { c: '#ef4444', shape: [[1,1,0],[0,1,1],[0,0,0]] },
+  J: { c: '#3b82f6', shape: [[1,0,0],[1,1,1],[0,0,0]] },
+  L: { c: '#f97316', shape: [[0,0,1],[1,1,1],[0,0,0]] }
+};
+const TYPES = Object.keys(PIECES);
+
+let board, current, next, hold, holdUsed, x, y, score, lines, level, gameOver, paused, dropTimer, lastDrop, bag;
+
+const $ = id => document.getElementById(id);
+const mainCtx = $('main').getContext('2d');
+const nextCtx = $('next').getContext('2d');
+const holdCtx = $('hold').getContext('2d');
+
+function newBag() {
+  const b = [...TYPES];
+  for (let i = b.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [b[i], b[j]] = [b[j], b[i]];
+  }
+  return b;
+}
+function popPiece() {
+  if (!bag || bag.length === 0) bag = newBag();
+  return bag.shift();
+}
+
+function newPiece(type) {
+  const p = PIECES[type];
+  return { type, shape: p.shape.map(r => [...r]), color: p.c };
+}
+
+function spawn() {
+  current = newPiece(next || popPiece());
+  next = popPiece();
+  x = Math.floor((COLS - current.shape[0].length) / 2);
+  y = 0;
+  holdUsed = false;
+  if (collide(current.shape, x, y)) {
+    gameOver = true;
+    saveScore();
+  }
+  drawNext();
+}
+
+function collide(shape, px, py) {
+  for (let r = 0; r < shape.length; r++) {
+    for (let c = 0; c < shape[r].length; c++) {
+      if (!shape[r][c]) continue;
+      const nx = px + c, ny = py + r;
+      if (nx < 0 || nx >= COLS || ny >= ROWS) return true;
+      if (ny >= 0 && board[ny][nx]) return true;
+    }
+  }
+  return false;
+}
+
+function merge() {
+  for (let r = 0; r < current.shape.length; r++) {
+    for (let c = 0; c < current.shape[r].length; c++) {
+      if (current.shape[r][c]) {
+        const ny = y + r;
+        if (ny >= 0) board[ny][x + c] = current.color;
+      }
+    }
+  }
+}
+
+function clearLines() {
+  let cleared = 0;
+  for (let r = ROWS - 1; r >= 0; r--) {
+    if (board[r].every(c => c)) {
+      board.splice(r, 1);
+      board.unshift(new Array(COLS).fill(0));
+      cleared++;
+      r++;
+    }
+  }
+  if (cleared > 0) {
+    const points = { 1: 100, 2: 300, 3: 500, 4: 800 }[cleared] || 0;
+    score += points * level;
+    lines += cleared;
+    level = Math.min(10, Math.floor(lines / 10) + 1);
+  }
+}
+
+function rotate(shape) {
+  const N = shape.length;
+  const out = Array.from({ length: N }, () => new Array(N).fill(0));
+  for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) out[c][N - 1 - r] = shape[r][c];
+  return out;
+}
+
+function tryRotate() {
+  const rotated = rotate(current.shape);
+  const kicks = [0, -1, 1, -2, 2];
+  for (const dx of kicks) {
+    if (!collide(rotated, x + dx, y)) { current.shape = rotated; x += dx; return; }
+  }
+}
+
+function move(dx, dy) {
+  if (!collide(current.shape, x + dx, y + dy)) { x += dx; y += dy; return true; }
+  return false;
+}
+
+function softDrop() {
+  if (!move(0, 1)) lock();
+}
+
+function hardDrop() {
+  while (move(0, 1)) score += 2;
+  lock();
+}
+
+function lock() {
+  merge();
+  clearLines();
+  spawn();
+}
+
+function holdPiece() {
+  if (holdUsed) return;
+  holdUsed = true;
+  if (hold) {
+    const tmp = hold;
+    hold = current.type;
+    current = newPiece(tmp);
+    x = Math.floor((COLS - current.shape[0].length) / 2);
+    y = 0;
+  } else {
+    hold = current.type;
+    spawn();
+  }
+  drawHold();
+}
+
+function getGhostY() {
+  let gy = y;
+  while (!collide(current.shape, x, gy + 1)) gy++;
+  return gy;
+}
+
+function draw() {
+  mainCtx.fillStyle = '#0f172a';
+  mainCtx.fillRect(0, 0, COLS * CELL, ROWS * CELL);
+  // grid
+  mainCtx.strokeStyle = '#1e293b';
+  for (let i = 1; i < COLS; i++) { mainCtx.beginPath(); mainCtx.moveTo(i * CELL, 0); mainCtx.lineTo(i * CELL, ROWS * CELL); mainCtx.stroke(); }
+  for (let i = 1; i < ROWS; i++) { mainCtx.beginPath(); mainCtx.moveTo(0, i * CELL); mainCtx.lineTo(COLS * CELL, i * CELL); mainCtx.stroke(); }
+  // board
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (board[r][c]) drawCell(mainCtx, c, r, board[r][c]);
+  }
+  if (current && !gameOver) {
+    // ghost
+    const gy = getGhostY();
+    for (let r = 0; r < current.shape.length; r++) for (let c = 0; c < current.shape[r].length; c++) {
+      if (current.shape[r][c]) drawCell(mainCtx, x + c, gy + r, current.color, 0.25);
+    }
+    // current
+    for (let r = 0; r < current.shape.length; r++) for (let c = 0; c < current.shape[r].length; c++) {
+      if (current.shape[r][c]) drawCell(mainCtx, x + c, y + r, current.color);
+    }
+  }
+  if (gameOver) {
+    mainCtx.fillStyle = 'rgba(0,0,0,0.7)';
+    mainCtx.fillRect(0, 0, COLS * CELL, ROWS * CELL);
+    mainCtx.fillStyle = '#fff';
+    mainCtx.font = 'bold 20px sans-serif';
+    mainCtx.textAlign = 'center';
+    mainCtx.fillText('GAME OVER', COLS * CELL / 2, ROWS * CELL / 2);
+  }
+  if (paused && !gameOver) {
+    mainCtx.fillStyle = 'rgba(0,0,0,0.6)';
+    mainCtx.fillRect(0, 0, COLS * CELL, ROWS * CELL);
+    mainCtx.fillStyle = '#fff';
+    mainCtx.font = 'bold 18px sans-serif';
+    mainCtx.textAlign = 'center';
+    mainCtx.fillText('PAUSED', COLS * CELL / 2, ROWS * CELL / 2);
+  }
+  $('score').textContent = score;
+  $('level').textContent = level;
+  $('lines').textContent = lines;
+}
+
+function drawCell(ctx, cx, cy, color, alpha = 1) {
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.fillRect(cx * CELL, cy * CELL, CELL, CELL);
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.strokeRect(cx * CELL + 0.5, cy * CELL + 0.5, CELL - 1, CELL - 1);
+  ctx.globalAlpha = 1;
+}
+
+function drawPreview(ctx, type) {
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, 80, 80);
+  if (!type) return;
+  const p = PIECES[type];
+  const cell = 16;
+  const w = p.shape[0].length, h = p.shape.length;
+  const offX = (80 - w * cell) / 2;
+  const offY = (80 - h * cell) / 2;
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    if (p.shape[r][c]) {
+      ctx.fillStyle = p.c;
+      ctx.fillRect(offX + c * cell, offY + r * cell, cell, cell);
+      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      ctx.strokeRect(offX + c * cell + 0.5, offY + r * cell + 0.5, cell - 1, cell - 1);
+    }
+  }
+}
+function drawNext() { drawPreview(nextCtx, next); }
+function drawHold() { drawPreview(holdCtx, hold); }
+
+function dropInterval() {
+  // level 1: 800ms, level 10: 80ms
+  return Math.max(80, 900 - level * 80);
+}
+
+function loop(ts) {
+  if (!paused && !gameOver) {
+    if (!lastDrop) lastDrop = ts;
+    if (ts - lastDrop > dropInterval()) {
+      softDrop();
+      lastDrop = ts;
+    }
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function start() {
+  board = Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
+  score = 0; lines = 0; level = 1;
+  gameOver = false; paused = false;
+  hold = null; next = null; bag = null;
+  spawn();
+  drawHold();
+  lastDrop = 0;
+  $('main').focus();
+}
+
+function saveScore() {
+  const key = 'tetris.scores';
+  let arr = [];
+  try { arr = JSON.parse(localStorage.getItem(key) || '[]'); } catch (e) {}
+  arr.push({ score, lines, level, date: new Date().toISOString().slice(0, 10) });
+  arr.sort((a, b) => b.score - a.score);
+  arr = arr.slice(0, 30);
+  localStorage.setItem(key, JSON.stringify(arr));
+  renderRanking();
+}
+
+function renderRanking() {
+  let arr = [];
+  try { arr = JSON.parse(localStorage.getItem('tetris.scores') || '[]'); } catch (e) {}
+  $('ranking').innerHTML = arr.slice(0, 10).map((r, i) =>
+    `<li class="border-b pb-1">${i + 1}. <span class="font-mono font-bold">${r.score}</span>点 / ${r.lines}行 / Lv${r.level} <span class="text-gray-400 text-xs">${r.date}</span></li>`
+  ).join('') || '<li class="text-gray-400">記録なし</li>';
+  $('highscore').textContent = arr[0]?.score || 0;
+}
+
+$('main').addEventListener('keydown', e => {
+  if (gameOver || paused) {
+    if (e.key === 'p' || e.key === 'P') { paused = !paused; e.preventDefault(); }
+    return;
+  }
+  switch (e.key) {
+    case 'ArrowLeft': move(-1, 0); e.preventDefault(); break;
+    case 'ArrowRight': move(1, 0); e.preventDefault(); break;
+    case 'ArrowDown': softDrop(); lastDrop = performance.now(); e.preventDefault(); break;
+    case 'ArrowUp': tryRotate(); e.preventDefault(); break;
+    case ' ': hardDrop(); lastDrop = performance.now(); e.preventDefault(); break;
+    case 'Shift': holdPiece(); e.preventDefault(); break;
+    case 'p': case 'P': paused = !paused; e.preventDefault(); break;
+  }
+});
+
+$('start').addEventListener('click', start);
+$('pause').addEventListener('click', () => { if (!gameOver) { paused = !paused; $('main').focus(); } });
+$('clearRanking').addEventListener('click', () => {
+  if (confirm('記録を全て削除しますか？')) { localStorage.removeItem('tetris.scores'); renderRanking(); }
+});
+
+renderRanking();
+start();
+paused = true;
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
